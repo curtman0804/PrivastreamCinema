@@ -4082,6 +4082,7 @@ const timelineStart = floorHalfHour(now);
             return current;
           }
           let updated = 0;
+          let matched = 0;
           let buzzrPrograms = -1;
           const next = current.map((channel) => {
             const identity = `${String(channel.addonId || '').trim()}:${String(channel.item?.id || channel.item?.imdb_id || '').trim()}`;
@@ -4090,17 +4091,28 @@ const timelineStart = floorHalfHour(now);
             if (identity === 'community.usa-tv-next:ustv-6ef7f0e8-ff2a-4df3-9069-db53ace915a1') {
               buzzrPrograms = schedule.length;
             }
+            matched += 1;
             const existing = channel.programs || [];
+            // BU23TR331: compare each guide entry, not just the outer bounds.
             if (existing.length === schedule.length &&
-                existing[0]?.startTime === schedule[0]?.startTime &&
-                existing[existing.length - 1]?.endTime === schedule[schedule.length - 1]?.endTime) {
+                existing.every((program, index) => {
+                  const incoming = schedule[index];
+                  return program.id === incoming.id &&
+                    program.title === incoming.title &&
+                    program.startTime === incoming.startTime &&
+                    program.endTime === incoming.endTime &&
+                    program.overview === incoming.overview &&
+                    program.thumbnail === incoming.thumbnail;
+                })) {
               return channel;
             }
             updated += 1;
             return { ...channel, programs: schedule };
           });
           console.log('[W121ZEPG171I EPG FIRST]',
-            'matchedChannels=' + updated,
+            'matchedChannels=' + matched,
+            'updatedChannels=' + updated,
+            '[BU23TR331 EPG CONTENT CHECK]',
             'buzzrPrograms=' + buzzrPrograms,
             'inventoryWaiting=true');
           return updated ? next : current;
@@ -5309,8 +5321,12 @@ const timelineStart = floorHalfHour(now);
       'id=' + id);
 
     try {
-      // V784N_DIRECT_OWNER_PLAYBACK
-      // Resolve ONLY through the addon that supplied this channel.
+      // BU23TR325: register routing metadata only; no guide or EPG mutation.
+      api.addons.registerLiveSourceInventory(
+        (Array.isArray(v788t10gRefreshResultRef.current) ? v788t10gRefreshResultRef.current : [])
+          .filter((entry) => !w121z148cIsQuarantined(entry) && !w121z147dConfirmedDead(entry)),
+        w161bScope
+      );
       const result = await api.addons.getStreams(
         addonId,
         'tv',

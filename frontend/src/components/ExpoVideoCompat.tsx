@@ -283,6 +283,8 @@ export const ExpoVideoCompat = forwardRef<
   // One native player must not receive overlapping replaceAsync requests.
   // The tail is settled after failures so a rejected source cannot block
   // subsequent recovery. This does not alter video selection or buffering.
+  // BU23TR308: track the last successful native replacement, not the React prop.
+  const bu23tr308AppliedUriRef = useRef<string | null>(null);
   const w154cReplaceTailRef = useRef<Promise<void>>(Promise.resolve());
   const w154cReplaceSerial = useCallback(
     (nextSource: VideoSource | null, isStale?: () => boolean): Promise<void> => {
@@ -301,6 +303,11 @@ export const ExpoVideoCompat = forwardRef<
           'seq=' + seq, 'queueMs=' + (startedAt - queuedAt));
         try {
           await player.replaceAsync(nextSource);
+          if (liveTvBufferGuard) {
+            bu23tr308AppliedUriRef.current = nextSource && typeof nextSource === 'object' && 'uri' in nextSource
+              ? String(nextSource.uri || '') : '';
+            console.log('[BU23TR308 NATIVE SOURCE TRACKED]', bu23tr308AppliedUriRef.current ? 'media' : 'clear');
+          }
           console.log('[W121ZLIVE159A]', 'replace-end', 'instance=' + instance,
             'seq=' + seq, 'durationMs=' + (Date.now() - startedAt),
             'staleAfter=' + String(Boolean(isStale?.())));
@@ -856,7 +863,7 @@ export const ExpoVideoCompat = forwardRef<
         return true;
       },
 
-      getSourceUri: () => uri,
+      getSourceUri: () => liveTvBufferGuard ? (bu23tr308AppliedUriRef.current ?? uri) : uri,
 
       reloadSourceAsync: async (nextUri?: string) => {
         // V789S25W108C9_TOKEN_AWARE_NATIVE_RELOAD
@@ -868,7 +875,7 @@ export const ExpoVideoCompat = forwardRef<
         const reloadUri =
           String(
             nextUri ||
-            uri ||
+            (liveTvBufferGuard ? (bu23tr308AppliedUriRef.current ?? uri) : uri) ||
             ''
           ).trim();
 

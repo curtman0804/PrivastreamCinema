@@ -45,9 +45,122 @@ fun buildBaseDataSourceFactory(context: Context, videoSource: VideoSource): Data
   }
 }
 
+// BU23TR230: maintain a verified direct Pluto master while its child playlists are active.
+// No URL rewriting, session substitution, segment/key requests or rendition restrictions.
+private class Bu23tr230MasterRefresh(
+  private val masterUrl: okhttp3.HttpUrl,
+  private val refreshClient: OkHttpClient,
+  private val now: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+) : okhttp3.Interceptor {
+  private val lock = Any()
+  private var masterRequest: okhttp3.Request? = null
+  private var lastAttemptMs = 0L
+  private var lastEmergencyMs = 0L
+
+  private fun sameOrigin(a: okhttp3.HttpUrl, b: okhttp3.HttpUrl): Boolean =
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+
+  private fun validMaster(response: okhttp3.Response): Boolean {
+    if (!response.isSuccessful || !sameOrigin(response.request.url, masterUrl)) return false
+    return try {
+      val body = response.peekBody(65536L).string()
+      body.lineSequence().firstOrNull()?.trim()?.removePrefix("\uFEFF") == "#EXTM3U" &&
+        body.lineSequence().any { it.startsWith("#EXT-X-STREAM-INF:") }
+    } catch (_: IOException) { false }
+  }
+
+  override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+    val request = chain.request()
+    if (request.method != "GET" || !sameOrigin(request.url, masterUrl)) return chain.proceed(request)
+    if (request.url == masterUrl) {
+      val response = chain.proceed(request)
+      if (validMaster(response)) synchronized(lock) {
+        masterRequest = request
+        lastAttemptMs = now()
+        android.util.Log.i("BU23TR230", "verified_direct_master")
+      }
+      return response
+    }
+    if (!request.url.encodedPath.endsWith(".m3u8", ignoreCase = true)) return chain.proceed(request)
+    synchronized(lock) {
+      val original = masterRequest
+      val current = now()
+      if (original != null && current - lastAttemptMs >= 4000L) {
+        lastAttemptMs = current
+        try {
+          refreshClient.newCall(original).execute().use { response ->
+            android.util.Log.i("BU23TR230", if (validMaster(response)) "same_master_refresh_ok" else "same_master_refresh_invalid")
+          }
+        } catch (_: IOException) {
+          android.util.Log.w("BU23TR230", "same_master_refresh_failed")
+        }
+      }
+    }
+    val response = chain.proceed(request)
+    // BU23TR236: only kirkwood, only a verified master and a same-origin
+    // child response that is actually an empty live ENDLIST. One retry at most.
+    // BU23TR302: include mantis in the existing bounded direct-child recovery.
+    val retryDevice = android.os.Build.DEVICE
+    if ((retryDevice != "kirkwood" && retryDevice != "mantis") || !isEmptyLiveChild(response)) return response
+    val refreshed = synchronized(lock) {
+      val original = masterRequest
+      val current = now()
+      if (original == null ||
+        (lastEmergencyMs != 0L && current - lastEmergencyMs < 4000L)) false
+      else {
+        lastEmergencyMs = current
+        lastAttemptMs = current
+        try {
+          refreshClient.newCall(original).execute().use { validMaster(it) }
+        } catch (_: IOException) { false }
+      }
+    }
+    if (!refreshed) return response
+    if (retryDevice == "mantis") android.util.Log.i("BU23TR302", "mantis_empty_child_refresh_retry")
+    android.util.Log.i("BU23TR236", "empty_child_refresh_retry")
+    response.close()
+    val retry = chain.proceed(request)
+    android.util.Log.i("BU23TR236", if (isEmptyLiveChild(retry))
+      "empty_child_retry_still_empty" else "empty_child_retry_response")
+    return retry
+  }
+
+  private fun isEmptyLiveChild(response: okhttp3.Response): Boolean {
+    if (!response.isSuccessful || !sameOrigin(response.request.url, masterUrl)) return false
+    return try {
+      val raw = response.peekBody(4096L).string()
+      if (raw.length >= 4096) false else {
+        val lines = raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        lines.firstOrNull()?.removePrefix("\uFEFF") == "#EXTM3U" &&
+          lines.any { it == "#EXT-X-ENDLIST" } &&
+          lines.any { it.startsWith("#EXT-X-TARGETDURATION:") } &&
+          lines.none { it.startsWith("#EXTINF:") || it.startsWith("#EXT-X-PART:") ||
+            it.startsWith("#EXT-X-STREAM-INF:") || it.startsWith("#EXT-X-PLAYLIST-TYPE:VOD") ||
+            !it.startsWith("#") }
+      }
+    } catch (_: IOException) { false }
+  }
+}
+
 @OptIn(UnstableApi::class)
 fun buildOkHttpDataSourceFactory(context: Context, videoSource: VideoSource): OkHttpDataSource.Factory {
-  val client = OkHttpClient.Builder().build()
+  val baseClient = OkHttpClient.Builder().build()
+  val sourceUri = videoSource.uri
+  val sourceHost = sourceUri?.host?.lowercase(java.util.Locale.ROOT) ?: ""
+  val sourcePath = sourceUri?.path ?: ""
+  val directPlutoHls = sourceUri?.scheme == "https" &&
+    (sourceHost == "pluto.tv" || sourceHost.endsWith(".pluto.tv")) &&
+    (videoSource.contentType == ContentType.HLS ||
+      (videoSource.contentType == ContentType.AUTO && sourcePath.endsWith(".m3u8", ignoreCase = true)))
+  val masterUrl = if (directPlutoHls && sourceUri != null) {
+    try { okhttp3.Request.Builder().url(sourceUri.toString()).build().url }
+    catch (_: IllegalArgumentException) { null }
+  } else null
+  val client = if (masterUrl != null) {
+    // Separate, bounded request client: no recursive interceptor or player restart.
+    val refreshClient = baseClient.newBuilder().callTimeout(2L, java.util.concurrent.TimeUnit.SECONDS).build()
+    baseClient.newBuilder().addInterceptor(Bu23tr230MasterRefresh(masterUrl, refreshClient)).build()
+  } else baseClient
 
   // If the application name has ANY non-ASCII characters, we need to strip them out. This is because using non-ASCII characters
   // in the User-Agent header can cause issues with getting the media to play.
@@ -107,6 +220,7 @@ internal fun buildExpoVideoMediaSource(context: Context, videoSource: VideoSourc
     return HlsMediaSource.Factory(dataSourceFactory)
       .setAllowChunklessPreparation(true)
       .setPlaylistParserFactory(audioRoles)
+      .setLoadErrorHandlingPolicy(Bu23tr218PlaylistRetryPolicy())
       .setExtractorFactory(Bu23npPlutoExtractor(null, audioEvidence, audioRoles = audioRoles))
       .createMediaSource(mediaItem)
   }
@@ -444,16 +558,58 @@ private class Bu23nqPrefix(
 
 // BU23OF: use Media3's own playlist parser. Do not edit playlists, URLs,
 // encryption settings, keys, or the HTTP data source.
+// BU23TR218: bound empty live playlist retries before escalating to source replacement.
+@OptIn(UnstableApi::class)
+private class Bu23tr218PlaylistRetryPolicy :
+  androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
+  override fun getMinimumLoadableRetryCount(dataType: Int): Int =
+    if (dataType == C.DATA_TYPE_MANIFEST) 12 else super.getMinimumLoadableRetryCount(dataType)
+
+  override fun getRetryDelayMsFor(
+    loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo
+  ): Long {
+    if (loadErrorInfo.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST &&
+      loadErrorInfo.exception.message == "BU23TR211 transient empty live playlist") {
+      val count = loadErrorInfo.errorCount
+      if (count > 10 || loadErrorInfo.loadEventInfo.loadDurationMs >= 20000L) {
+        android.util.Log.w("BU23TR218", "empty_playlist_retry_budget_exhausted")
+        return C.TIME_UNSET
+      }
+      android.util.Log.i("BU23TR218", "empty_playlist_native_retry count=$count")
+      return 750L
+    }
+    return super.getRetryDelayMsFor(loadErrorInfo)
+  }
+}
+
 @OptIn(UnstableApi::class)
 private class Bu23ofAudioRoles : HlsPlaylistParserFactory {
   private val base = DefaultHlsPlaylistParserFactory()
   @Volatile private var audioFormat: Format? = null
   override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> = wrap(base.createPlaylistParser())
   override fun createPlaylistParser(master: HlsMultivariantPlaylist,
-    previous: HlsMediaPlaylist?): ParsingLoadable.Parser<HlsPlaylist> = wrap(base.createPlaylistParser(master, previous))
-  private fun wrap(parser: ParsingLoadable.Parser<HlsPlaylist>): ParsingLoadable.Parser<HlsPlaylist> =
+    previous: HlsMediaPlaylist?): ParsingLoadable.Parser<HlsPlaylist> = wrap(base.createPlaylistParser(master, previous), previous)
+  private fun wrap(parser: ParsingLoadable.Parser<HlsPlaylist>, previous: HlsMediaPlaylist? = null): ParsingLoadable.Parser<HlsPlaylist> =
     ParsingLoadable.Parser { uri, input ->
       val playlist = parser.parse(uri, input)
+      // BU23TR211: a temporary empty live ENDLIST is not a completed stream.
+      // Preserve the existing HLS tracker and let its normal load retry policy run.
+      // Nonempty playlists, explicit VOD, master playlists and LL-HLS parts pass.
+      if (playlist is HlsMediaPlaylist && playlist.hasEndTag &&
+        playlist.playlistType != HlsMediaPlaylist.PLAYLIST_TYPE_VOD &&
+        playlist.segments.isEmpty() && playlist.trailingParts.isEmpty()) {
+        // BU23TR221: reuse only this tracker's existing snapshot for the identical
+        // rendition URI. Never extend it, invent segments or clear a genuine ENDLIST.
+        // Media3 still owns its unchanged-playlist/stuck and live-window handling.
+        if (previous != null && previous.baseUri == playlist.baseUri &&
+          !previous.hasEndTag && previous.playlistType != HlsMediaPlaylist.PLAYLIST_TYPE_VOD &&
+          (previous.segments.isNotEmpty() || previous.trailingParts.isNotEmpty())) {
+          android.util.Log.i("BU23TR221", "empty_live_endlist action=retain_same_rendition_snapshot")
+          return@Parser previous
+        }
+        android.util.Log.w("BU23TR211", "empty_live_endlist action=retry_playlist")
+        throw IOException("BU23TR211 transient empty live playlist")
+      }
       if (playlist is HlsMultivariantPlaylist) {
         val rendition = playlist.audios.singleOrNull()
         audioFormat = if (rendition != null && rendition.url != null &&

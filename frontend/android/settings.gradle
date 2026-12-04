@@ -37,3 +37,26 @@ expoAutolinking.useExpoVersionCatalog()
 
 include ':app'
 includeBuild(expoAutolinking.reactNativeGradlePlugin)
+
+
+// BU23TR337_NATIVE_TEMPLATE: use the tracked native source on every Android Gradle build.
+// This runs during settings evaluation, before Android projects configure compilation.
+def bu23NativeRoot = new File(settingsDir, '../node_modules/expo-video')
+def bu23NativeTemplate = new File(settingsDir, '../scripts/bu23oo-expo-video/DataSourceUtils.kt')
+def bu23NativeTarget = new File(bu23NativeRoot, 'android/src/main/java/expo/modules/video/utils/DataSourceUtils.kt')
+def bu23NativePackage = new File(bu23NativeRoot, 'package.json')
+if (!bu23NativeTemplate.isFile() || !bu23NativeTarget.isFile() || !bu23NativePackage.isFile()) {
+    throw new GradleException('BU23 native template/dependency missing; install the pinned frontend dependencies first')
+}
+def bu23NativeVersion = new groovy.json.JsonSlurper().parse(bu23NativePackage).version
+if (bu23NativeVersion != '3.0.16') {
+    throw new GradleException('BU23 native template requires expo-video 3.0.16; review native compatibility before upgrading')
+}
+def bu23NativeBytes = bu23NativeTemplate.bytes
+if (!java.util.Arrays.equals(bu23NativeTarget.bytes, bu23NativeBytes)) {
+    bu23NativeTarget.bytes = bu23NativeBytes
+}
+if (!java.util.Arrays.equals(bu23NativeTarget.bytes, bu23NativeBytes)) {
+    throw new GradleException('BU23 native template synchronization failed')
+}
+println('BU23TR337_NATIVE_TEMPLATE=PASS')

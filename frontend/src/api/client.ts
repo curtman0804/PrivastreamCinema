@@ -1050,13 +1050,43 @@ export const api = {
     },
   },
   addons: {
+    registerLiveSourceInventory: tr325Register,
     getAll: async (): Promise<Addon[]> => {
       const response = await apiClient.get('/api/addons');
       return response.data;
     },
-    getStreams: async (addonId: string, type: string, id: string): Promise<{ streams: Stream[] }> => {
+    getStreams: async (addonId: string, type: string, id: string, failedLiveUrl?: string): Promise<{ streams: Stream[] }> => {
+      const bu23tr322Choice = await bu23tr322Preferred(addonId, type, id, failedLiveUrl);
+      if (bu23tr322Choice) return bu23tr322Choice;
+      return tr325Select(addonId, type, id, failedLiveUrl, async () => {
       const response = await apiClient.get(`/api/addons/${addonId}/stream/${type}/${id}`);
-      return response.data;
+      // BU23TR277: prefer only a relay already supplied by the authorized owner API.
+      // Never construct tokens, alter provider URLs, or change other add-ons.
+      const payload = response.data;
+      if (addonId !== 'org.plutotv' || type !== 'tv' || !Array.isArray(payload?.streams)) {
+        return payload;
+      }
+      const relay = (value: unknown): string => {
+        if (typeof value !== 'string') return '';
+        const v = value.trim();
+        // Exact deployed origin and path; the opaque token must already exist.
+        if (!/^(?:https:\/\/api\.privastreamsolutions\.com)?\/api\/live\/pluto\/master\.m3u8\?[^#]*$/i.test(v)) return '';
+        if (!/[?&]token=[^&#\s]+/.test(v) || /\s/.test(v)) return '';
+        return v.startsWith('/') ? 'https://api.privastreamsolutions.com' + v : v;
+      };
+      const preferred: Stream[] = [];
+      const other: Stream[] = [];
+      for (const stream of payload.streams) {
+        const chosen = relay(stream?.url) || relay(stream?.directUrl) || relay(stream?.proxyUrl);
+        if (chosen) {
+          preferred.push({ ...stream, url: chosen });
+        } else {
+          other.push(stream);
+        }
+      }
+      console.log('[BU23TR277 OWNER ROUTE]', 'relay=' + preferred.length, 'other=' + other.length);
+      return preferred.length ? { ...payload, streams: [...preferred, ...other] } : payload;
+      });
     },
     getAllStreams: async (type: string, id: string, onProgress?: (streams: Stream[]) => void): Promise<{ streams: Stream[]; discoveryStatus?: { backend: 'success' | 'empty' | 'failed'; torrentio: 'success' | 'empty' | 'failed'; tpb: 'success' | 'empty' | 'failed'; hadFailure: boolean; authoritativeEmpty: boolean } }> => {
       console.log(`[STREAMS] ========== Fetching streams for ${type}/${id} ==========`);
@@ -1900,3 +1930,134 @@ export const api = {
 };
 
 export default apiClient;
+// BU23TR322: one guide identity; only the previously verified equivalent source.
+let bu23tr322LastAlternate = '';
+let bu23tr322CooldownUntil = 0;
+async function bu23tr322Preferred(addonId: string, type: string, id: string, failedLiveUrl?: string): Promise<{streams: Stream[]} | null> {
+  if (addonId !== 'org.plutotv' || type !== 'tv' || !/^(?:00s-replay|62ba60f059624e000781c436)$/i.test(id)) return null;
+  if (failedLiveUrl && bu23tr322LastAlternate && failedLiveUrl === bu23tr322LastAlternate) {
+    bu23tr322CooldownUntil = Date.now() + 120000;
+    console.log('[BU23TR322 SOURCE COOLDOWN]', 'source=stremtv', 'reason=active-source-failure');
+  }
+  if (Date.now() < bu23tr322CooldownUntil) return null;
+  try {
+    // The existing authenticated addon API verifies this addon is installed for the user.
+    const result = await apiClient.get('/api/addons/com.stremtv.us/stream/tv/stremtv-us:00sReplay.us', { timeout: 3500 });
+    const offers = Array.isArray(result.data?.streams) ? result.data.streams : [];
+    for (const offer of offers) {
+      const url = String(offer?.url || offer?.directUrl || offer?.proxyUrl || '').trim();
+      // Preserve the provider-issued URL and every advertised rendition; no URL rewriting.
+      if (!/^https:\/\/[^/?#@\s]+\/[^?#\s]*\.m3u8(?:\?[^#\s]*)?$/i.test(url)) continue;
+      bu23tr322LastAlternate = url;
+      console.log('[BU23TR322 BEST SOURCE]', 'source=stremtv', 'channel=00s-replay');
+      // Return only the preferred offer, so legacy Pluto relay ordering cannot override it.
+      return { ...result.data, streams: [{ ...offer, url }] };
+    }
+    console.log('[BU23TR322 OWNER FALLBACK]', 'reason=no-eligible-alternate');
+  } catch (_) {
+    console.log('[BU23TR322 OWNER FALLBACK]', 'reason=alternate-unavailable');
+  }
+  return null;
+}
+// BU23TR325: registry of explicitly matching station identities, not display rows.
+type Tr325Source = {addonId: string; id: string};
+type Tr325Payload = {streams: Stream[]};
+let tr325Scope = '';
+let tr325ReadScope: (() => string | null) | null = null;
+let tr325Groups = new Map<string, Tr325Source[]>();
+let tr325Cooldown = new Map<string, number>();
+let tr325Selected = new Map<string, {source: string; urls: string[]}>();
+const tr325Key = (a: string, i: string) => JSON.stringify([a,i]);
+const tr325SafeId = (s: string) => /^[A-Za-z0-9._:-]{1,256}$/.test(s);
+const tr325Name = (s: unknown) => String(s || '').trim().toLowerCase().replace(/\s+/g,' ');
+function tr325Clear() { tr325Scope=''; tr325ReadScope=null; tr325Groups.clear(); tr325Cooldown.clear(); tr325Selected.clear(); }
+function tr325Register(rows: any[], readScope: () => string | null) {
+  const scope = readScope();
+  if (!scope || !Array.isArray(rows)) { tr325Clear(); return; }
+  if (scope !== tr325Scope) { tr325Clear(); tr325Scope=scope; }
+  tr325ReadScope=readScope;
+  const buckets = new Map<string, Map<string,Tr325Source>>();
+  const membership = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const item = row?.item || {};
+    const addonId = String(row?.addonId || '').trim();
+    const id = String(item.imdb_id || item.id || '').trim();
+    const name = tr325Name(row?.name);
+    const tvg = String(item.tvgId || item.tvg_id || item.behaviorHints?.tvgId || '').trim().toLowerCase();
+    if (!tr325SafeId(addonId) || !tr325SafeId(id) || !tr325SafeId(tvg) || name.length < 4) continue;
+    const groupKey=JSON.stringify([name,tvg]); const key=tr325Key(addonId,id);
+    const bucket=buckets.get(groupKey) || new Map<string,Tr325Source>();
+    bucket.set(key,{addonId,id}); buckets.set(groupKey,bucket);
+    const groups=membership.get(key) || new Set<string>(); groups.add(groupKey); membership.set(key,groups);
+  }
+  const next=new Map<string,Tr325Source[]>();
+  for (const bucket of buckets.values()) {
+    const members=Array.from(bucket.values());
+    // Refuse ambiguity: one distinct feed per addon, and no conflicting station metadata.
+    if (members.length<2 || new Set(members.map(m=>m.addonId)).size!==members.length ||
+        Array.from(bucket.keys()).some(k=>membership.get(k)?.size!==1)) continue;
+    for (const [key] of bucket) next.set(key,members);
+  }
+  tr325Groups=next;
+  for (const key of tr325Selected.keys()) {
+    const selected=tr325Selected.get(key);
+    if (!next.get(key)?.some(m=>tr325Key(m.addonId,m.id)===selected?.source)) tr325Selected.delete(key);
+  }
+  for (const key of tr325Cooldown.keys()) if (!next.has(key) || (tr325Cooldown.get(key)||0)<=Date.now()) tr325Cooldown.delete(key);
+  console.log('[BU23TR325 ROUTE INVENTORY]', 'eligibleIdentities='+next.size);
+}
+function tr325Url(s: any): string { return String(s?.url || s?.directUrl || s?.proxyUrl || '').trim(); }
+function tr325Playable(u: string): boolean { return /^https?:\/\//i.test(u) || u.startsWith('/api/'); }
+function tr325Hls(u: string): boolean { return /^https:\/\/[^/?#@\s]+\/[^?#\s]*\.m3u8(?:\?[^#\s]*)?$/i.test(u); }
+async function tr325Select(addonId: string,type: string,id: string,failedUrl: string|undefined,owner:()=>Promise<Tr325Payload>): Promise<Tr325Payload> {
+  if (type!=='tv' || (addonId==='org.plutotv' && /^(?:00s-replay|62ba60f059624e000781c436)$/i.test(id))) return owner();
+  if (!tr325ReadScope || tr325ReadScope()!==tr325Scope) { tr325Clear(); return owner(); }
+  const key=tr325Key(addonId,id); const group=tr325Groups.get(key);
+  if (!group) return owner();
+  const scope=tr325Scope;
+  const validScope=()=>tr325Scope===scope && tr325ReadScope?.()===scope;
+  const last=tr325Selected.get(key);
+  if (failedUrl && last?.urls.includes(failedUrl)) {
+    tr325Cooldown.set(last.source,Date.now()+120000);
+    tr325Selected.delete(key);
+    console.log('[BU23TR325 SOURCE COOLDOWN]', 'reason=active-source-failure');
+  }
+  const preferred=tr325Selected.get(key)?.source || key;
+  const sorted=group.slice().sort((a,b)=>Number(tr325Key(b.addonId,b.id)===preferred)-Number(tr325Key(a.addonId,a.id)===preferred) || Number(tr325Key(b.addonId,b.id)===key)-Number(tr325Key(a.addonId,a.id)===key));
+  // A cooled owner remains a last resort; no more than two alternate requests.
+  const eligible=sorted.filter(s=>(tr325Cooldown.get(tr325Key(s.addonId,s.id))||0)<=Date.now());
+  const ordered=eligible.filter(s=>tr325Key(s.addonId,s.id)!==key).slice(0,2);
+  const ownerSource={addonId,id};
+  if (eligible.some(s=>tr325Key(s.addonId,s.id)===key)) {
+    if (preferred===key || !ordered.some(s=>tr325Key(s.addonId,s.id)===preferred)) ordered.unshift(ownerSource);
+    else ordered.splice(1,0,ownerSource);
+  } else ordered.push(ownerSource);
+  let original:Tr325Payload|undefined; let ownerError:unknown; let ownerTried=false;
+  for (const source of ordered) {
+    if (!validScope()) return {streams:[]};
+    const sourceKey=tr325Key(source.addonId,source.id);
+    try {
+      let result:Tr325Payload;
+      if (sourceKey===key) { ownerTried=true; original=await owner(); result=original; }
+      else {
+        const response=await apiClient.get(`/api/addons/${source.addonId}/stream/tv/${source.id}`,{timeout:3500});
+        result=response.data;
+      }
+      if (!validScope()) return {streams:[]};
+      const streams=Array.isArray(result?.streams)?result.streams:[];
+      const valid=streams.filter(s=>sourceKey===key?tr325Playable(tr325Url(s)):tr325Hls(tr325Url(s)));
+      // An owner-only payload retains existing ordering and all other metadata.
+      if (valid.length) {
+        const selected=valid.find(s=>/\.m3u8(?:[?#]|$)/i.test(tr325Url(s))) || valid[0];
+        tr325Selected.set(key,{source:sourceKey,urls:sourceKey===key?valid.map(tr325Url):[tr325Url(selected)]});
+        console.log('[BU23TR325 SOURCE SELECTED]', 'addon='+source.addonId, 'role='+(sourceKey===key?'owner':'alternate'));
+        return sourceKey===key?result:{...result,streams:[{...selected,url:tr325Url(selected)}]};
+      }
+    } catch(e) { if (sourceKey===key) ownerError=e; }
+    if (validScope()) tr325Cooldown.set(sourceKey,Date.now()+120000);
+  }
+  if (!validScope()) return {streams:[]};
+  if (!ownerTried) return owner();
+  if (ownerError) throw ownerError;
+  return original || {streams:[]};
+}

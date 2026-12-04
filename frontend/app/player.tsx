@@ -604,6 +604,10 @@ export default function PlayerScreen() {
   // ============================================================
   const _v785LiveReconnectInFlightRef = useRef(false);
   const _v785LiveReconnectSequenceRef = useRef(0);
+  // BU23TR227: mounted recovery eligibility survives the internal start-gate reset.
+  const _bu23tr227DirectRecoveryRef = useRef<{
+    addonId: string; contentId: string; uri: string;
+  } | null>(null);
 
   // V789N7_LIVE_BREAK_STALL_RECOVERY
   // Live Pluto may enter a sustained buffering state at a break boundary
@@ -961,6 +965,7 @@ export default function PlayerScreen() {
         _v785LiveReconnectSequenceRef.current += 1;
 
         playbackStartedRef.current = false;
+        _bu23tr227DirectRecoveryRef.current = null;
         setPlaybackStarted(false);
 
         videoRetryCountRef.current = 0;
@@ -1081,7 +1086,9 @@ export default function PlayerScreen() {
           await liveApi.addons.getStreams(
             liveAddonId,
             'tv',
-            liveContentId
+            liveContentId,
+            (reason === 'native-source-error' || reason === 'buffer-stall' || reason === 'progress-stall')
+              ? String(videoRef.current?.getSourceUri?.() || '') : undefined
           );
 
         const streams =
@@ -1103,12 +1110,22 @@ export default function PlayerScreen() {
             streamUrl.startsWith('/api/')
           );
 
-        const nextUrl =
+        const _bu23tr299Current = String(videoRef.current?.getSourceUri?.() || '');
+        const _bu23tr299IsRelay = (v: string) => /^https:\/\/api\.privastreamsolutions\.com\/api\/live\/pluto\/master\.m3u8\?[^#\s]+$/i.test(v) && /[?&]token=[^&#\s]+/.test(v);
+        const _bu23tr299IsDirect = (v: string) => /^https:\/\/(?:[a-z0-9-]+\.)+pluto\.tv(?::443)?\/[^?#\s\\]*\/stitch\/hls\/[^?#\s\\]*\.m3u8(?:\?[^#\s\\]*)?$/i.test(v) || /^https:\/\/(?:[a-z0-9-]+\.)+pluto\.tv(?::443)?\/stitch\/hls\/[^?#\s\\]*\.m3u8(?:\?[^#\s\\]*)?$/i.test(v);
+        const _bu23tr299Reason = reason === 'native-source-error' || reason === 'buffer-stall' || reason === 'progress-stall';
+        const _bu23tr299Scope = liveAddonId === 'org.plutotv' && /^(?:00s-replay|62ba60f059624e000781c436)$/i.test(liveContentId);
+        const _bu23tr299Offer = streams.some((s: any) => _bu23tr299IsRelay(String(s?.url || '').trim()));
+        const _bu23tr299Direct = streams.map((s: any) => String(s?.url || '').trim()).find(_bu23tr299IsDirect) || '';
+        const _bu23tr299Prior = _bu23tr227DirectRecoveryRef.current;
+        const _bu23tr299Started = playbackStartedRef.current || reason === 'buffer-stall' || (!!_bu23tr299Prior && _bu23tr299Prior.addonId === liveAddonId && _bu23tr299Prior.contentId === liveContentId && _bu23tr299Prior.uri === _bu23tr299Current);
+        const _bu23tr299Alternate = _bu23tr299Scope && _bu23tr299Reason && _bu23tr299Offer && !!_bu23tr299Direct && _bu23tr299Started && typeof videoRef.current?.reloadSourceAsync === 'function' && (_bu23tr299IsRelay(_bu23tr299Current) || _bu23tr299IsDirect(_bu23tr299Current));
+        const nextUrl = _bu23tr299Alternate ? _bu23tr299Direct : (
           candidates.find((streamUrl: string) =>
             /\.m3u8(?:[?#]|$)/i.test(streamUrl)
           ) ||
           candidates[0] ||
-          '';
+          '');
 
         if (!nextUrl) {
           throw new Error(
@@ -1145,19 +1162,32 @@ export default function PlayerScreen() {
             '/api/live/pluto/master.m3u8'
           );
 
+        const _bu23tr227CurrentUri = String(videoRef.current?.getSourceUri?.() || '');
+        const _bu23tr227PreviousRecovery = _bu23tr227DirectRecoveryRef.current;
+        const _bu23tr227Continuing = !!_bu23tr227PreviousRecovery &&
+          _bu23tr227PreviousRecovery.addonId === liveAddonId &&
+          _bu23tr227PreviousRecovery.contentId === liveContentId &&
+          _bu23tr227PreviousRecovery.uri === _bu23tr227CurrentUri;
+        const _bu23tr227DirectEligible =
+          reason === 'native-source-error' &&
+          (playbackStartedRef.current || _bu23tr227Continuing) &&
+          liveAddonId === 'org.plutotv' &&
+          typeof videoRef.current?.reloadSourceAsync === 'function' &&
+          /^https?:\/\/(?:[a-z0-9-]+\.)*pluto\.tv(?::\d+)?(?:[/?#]|$)/i.test(nextUrl) &&
+          /^https?:\/\/(?:[a-z0-9-]+\.)*pluto\.tv(?::\d+)?(?:[/?#]|$)/i.test(_bu23tr227CurrentUri) &&
+          /\.m3u8(?:[?#]|$)/i.test(nextUrl);
         const _v787zSilentPlutoRecovery =
-          (
-            reason === 'native-source-error' ||
-            reason === 'buffer-stall' ||
-            reason === 'progress-stall'
-          ) &&
-          (
-            playbackStartedRef.current ||
-            reason === 'buffer-stall'
-          ) &&
-          _v789s25w121zdIsPlutoRelay;
+          ((reason === 'native-source-error' || reason === 'buffer-stall' || reason === 'progress-stall') &&
+            (playbackStartedRef.current || reason === 'buffer-stall') &&
+            _v789s25w121zdIsPlutoRelay) || _bu23tr227DirectEligible || _bu23tr299Alternate;
 
         if (_v787zSilentPlutoRecovery) {
+          if (!_v789s25w121zdIsPlutoRelay) {
+            console.log('[BU23TR224 DIRECT PLUTO INPLACE RECOVERY]', 'reason=' + reason);
+            if (!playbackStartedRef.current && _bu23tr227Continuing) {
+              console.log('[BU23TR227 CONTINUED DIRECT RECOVERY]');
+            }
+          }
           try {
             const selectedAudio =
               videoRef.current?.getSelectedAudioTrack?.() || null;
@@ -1258,6 +1288,21 @@ export default function PlayerScreen() {
             'native-reload=true'
           );
 
+          if (_bu23tr299Alternate) {
+            _bu23tr227DirectRecoveryRef.current = {
+              addonId: liveAddonId, contentId: liveContentId, uri: nextUrl,
+            };
+            console.log('[BU23TR299 AUTHORIZED DIRECT RECOVERY]', 'from=' + (_bu23tr299IsRelay(_bu23tr299Current) ? 'relay' : 'direct'), 'reason=' + reason);
+          } else if (_bu23tr227DirectEligible) {
+            _bu23tr227DirectRecoveryRef.current = {
+              addonId: liveAddonId, contentId: liveContentId, uri: _bu23tr227CurrentUri,
+            };
+          }
+          // BU23TR295: a new relay source owns a new buffering epoch.
+          // Do not let the old source's elapsed stall immediately reload the new one.
+          if (_v789s25w121zdIsPlutoRelay || _bu23tr299Alternate) {
+            _v789n7LiveBufferSinceRef.current = 0;
+          }
           await _v789s25w108c9Compat.reloadSourceAsync(
             nextUrl
           );
@@ -1270,6 +1315,10 @@ export default function PlayerScreen() {
             return false;
           }
 
+          if (_v789s25w121zdIsPlutoRelay || _bu23tr299Alternate) {
+            _v789n7LiveBufferSinceRef.current = 0;
+            console.log('[BU23TR295 RELAY BUFFER EPOCH RESET]');
+          }
           console.log(
             '[V789S25W108C9 LIVE RECOVER] token-aware native reload complete'
           );
@@ -1320,6 +1369,7 @@ export default function PlayerScreen() {
         // A replacement HLS source must become a NEW playback-start cycle,
         // otherwise status.isPlaying cannot re-enter the block that hides
         // the unified loading overlay.
+        _bu23tr227DirectRecoveryRef.current = null;
         setPlaybackStarted(false);
         playbackStartedRef.current = false;
         setIsRebuffering(false);
@@ -1701,6 +1751,7 @@ export default function PlayerScreen() {
           // V785L6B: this replacement must resume with chrome hidden.
           _v785lSuppressNextControlRevealRef.current = true;
 
+          _bu23tr227DirectRecoveryRef.current = null;
           setPlaybackStarted(false);
           playbackStartedRef.current = false;
           setIsRebuffering(false);
@@ -5870,6 +5921,11 @@ export default function PlayerScreen() {
             // the current frame visible; a sustained stall self-recovers.
             setIsRebuffering(false);
 
+            // BU23TR295: do not accumulate stall time during a relay reload.
+            if (_v785LiveReconnectInFlightRef.current) {
+              _v789n7LiveBufferSinceRef.current = 0;
+              return;
+            }
             const _v789n7Now = Date.now();
 
             if (_v789n7LiveBufferSinceRef.current <= 0) {
@@ -7575,6 +7631,7 @@ switch (evt.eventType) {
       console.log(`[PLAYER] Trying fallback stream ${nextIndex + 1}/${fallbackUrls.length}`);
       setCurrentStreamIndex(nextIndex);
       setStreamUrl(fallbackUrls[nextIndex]);
+      _bu23tr227DirectRecoveryRef.current = null;
       setPlaybackStarted(false);
       playbackStartedRef.current = false; // V506
       setError(null);
@@ -7664,6 +7721,7 @@ switch (evt.eventType) {
       // behavior remains unchanged.
       if (!_v769SeamlessSeekRecovery) {
         setStreamUrl(null);
+        _bu23tr227DirectRecoveryRef.current = null;
         setPlaybackStarted(false);
         playbackStartedRef.current = false; // V506
         setIsLoading(true);
@@ -8674,6 +8732,7 @@ const response = await api.subtitles.get(cType, cId + (_v417_hint ? ('?release='
           v769SeekRecoveryTargetRef.current;
 
         if (_v769RecoveryTarget !== null) {
+          _bu23tr227DirectRecoveryRef.current = null;
           setPlaybackStarted(false);
           playbackStartedRef.current = false;
           setIsLoading(false);
