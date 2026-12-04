@@ -361,6 +361,12 @@ async function _v259EvictOldestStreams(keepNewest: number): Promise<void> {
     ];
     const toDelete = (keys || []).filter((k: string) => {
       if (typeof k !== 'string') return false;
+      // BU23TR350: preserve the exact verified-guide presentation cache.
+      // Live TV still validates schema, scope, age and rows before painting.
+      if (k === 'bu23tr346:verified-guide:v1') {
+        console.log('[BU23TR350 STARTUP RETAIN]', 'verifiedGuide=true');
+        return false;
+      }
       for (const p of KEEP_PREFIXES) {
         if (k === p || k.indexOf(p) === 0) return false;
       }

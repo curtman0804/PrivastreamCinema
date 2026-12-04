@@ -33,6 +33,8 @@ import {
 // W121ZEPG161B - conservative warm-start guide cache.
 // The authoritative live inventory and EPG refresh remain unchanged.
 const W161B_CACHE_KEY = 'w121zepg161b:guide:v1';
+// BU23TR346: verified-only presentation snapshot; never used as full inventory evidence.
+const BU23TR346_STARTUP_KEY = 'bu23tr346:verified-guide:v1';
 // W121ZLIVE175A: preserve only prior NexoTV rows from a successful, fully
 // completed inventory. Never renew this recovery snapshot on rate-limit pages.
 const W175A_NEXO_GOOD_KEY = 'w121zlive175a:nexo:good:v1';
@@ -3367,6 +3369,7 @@ const timelineStart = floorHalfHour(now);
       setLoading(true);
     }
 
+    let bu23tr346Scope = w161bScope();
     try {
       // W121ZEPG161B: rehydrate only a recent, complete snapshot from the
       // identical account and installed-addon inventory. Never use a cache
@@ -3397,12 +3400,14 @@ const timelineStart = floorHalfHour(now);
             'addonCount=' + w161gAddons.length,
             'scopeReady=' + !!scope);
           if (scope) {
-            const raw = await W121zEpg161bStorage.getItem(W161B_CACHE_KEY);
-            // Bound parsing work and memory before deserializing any cache payload.
-            const snapshot = raw && raw.length <= W161D_MAX_CACHE_BYTES
-              ? JSON.parse(raw) : null;
-            const rows = snapshot?.channels;
-            const valid = snapshot?.schema === 1 &&
+            bu23tr346Scope = scope;
+            const bu23tr346Candidates = await Promise.all([
+              W121zEpg161bStorage.getItem(W161B_CACHE_KEY).catch(() => null),
+              W121zEpg161bStorage.getItem(BU23TR346_STARTUP_KEY).catch(() => null),
+            ]);
+            const bu23tr346Valid = (snapshot: any) => {
+              const rows = snapshot?.channels;
+              return snapshot?.schema === 1 &&
               snapshot?.scope === scope &&
               snapshot?.compact === true &&
               Number.isFinite(snapshot?.savedAt) &&
@@ -3417,6 +3422,21 @@ const timelineStart = floorHalfHour(now);
                 !!String(row?.name || '').trim() &&
                 !!String(row?.item?.id || '').trim() &&
                 Array.isArray(row?.programs) && row.programs.length === 0);
+            };
+            const bu23tr346Parsed = bu23tr346Candidates.map((raw, index) => {
+              try {
+                const snapshot = raw && raw.length <= W161D_MAX_CACHE_BYTES ? JSON.parse(raw) : null;
+                return { raw, index, snapshot };
+              } catch { return { raw, index, snapshot: null }; }
+            });
+            const bu23tr346Chosen = bu23tr346Parsed.filter((entry) => bu23tr346Valid(entry.snapshot))
+              .sort((a, b) => b.snapshot.savedAt - a.snapshot.savedAt)[0];
+            const raw = bu23tr346Chosen?.raw || bu23tr346Candidates[0];
+            const snapshot = bu23tr346Chosen?.snapshot || bu23tr346Parsed[0].snapshot;
+            const rows = snapshot?.channels;
+            const valid = bu23tr346Valid(snapshot);
+            console.log('[BU23TR346 STARTUP CACHE]', 'valid=' + valid,
+              'kind=' + (bu23tr346Chosen?.index === 1 ? 'verified-only' : 'complete'));
             // W121ZEPG161K: log the exact reason for a rejected cached guide.
             // Diagnostics only: do not alter the admission predicate.
             const w161kBadRows = Array.isArray(rows) ? rows.reduce((totals: any, row: any) => {
@@ -3432,7 +3452,7 @@ const timelineStart = floorHalfHour(now);
             // Briefly allow it to settle, but NEVER accept a different account/addon scope.
             let w161lScopeNow = w161bScope();
             let w161lRetryCount = 0;
-            while (valid && w161lScopeNow !== scope && w161lRetryCount < 5 &&
+            while (!w161lScopeNow && w161lRetryCount < 10 &&
                    generation === loadGenerationRef.current &&
                    !w121zlive122Signal.aborted && !guideLoadedRef.current) {
               await new Promise<void>((resolve) => setTimeout(resolve, 200));
@@ -3493,6 +3513,11 @@ const timelineStart = floorHalfHour(now);
               } catch (w161amError) {
                 console.warn('[W121ZEPG161AM EPG] schedule restore skipped', w161amError);
               }
+              // Recheck after the asynchronous schedule read, not only before it.
+              if (generation !== loadGenerationRef.current || w121zlive122Signal.aborted) return;
+              if (w161bScope() !== scope) {
+                console.log('[BU23TR346 STARTUP CACHE] scope changed before paint; skipped');
+              } else {
               setChannels(w161amRows);
               guideLoadedRef.current = true;
               setLoading(false);
@@ -3508,6 +3533,7 @@ const timelineStart = floorHalfHour(now);
                 return;
               }
               console.log('[W121ZEPG161AI EPG] authoritative inventory and EPG refresh starting');
+              }
             } else {
               console.log('[W121ZEPG161G CACHE] MISS',
                 'present=' + !!raw,
@@ -3528,6 +3554,17 @@ const timelineStart = floorHalfHour(now);
         }
       }
 
+      // A temporary loading flag must not permanently disable early guide paint.
+      // Pin an exact scope before starting network work; never accept a different scope.
+      if (!bu23tr346Scope) bu23tr346Scope = w161bScope();
+      for (let retry = 0; retry < 10 && !w161bScope() &&
+           generation === loadGenerationRef.current && !w121zlive122Signal.aborted; retry++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 200));
+      }
+      if (generation !== loadGenerationRef.current || w121zlive122Signal.aborted) return;
+      if (!bu23tr346Scope) bu23tr346Scope = w161bScope();
+      const bu23tr346NetworkScope = w161bScope() === bu23tr346Scope ? bu23tr346Scope : null;
+      console.log('[BU23TR346 EARLY SCOPE]', 'ready=' + !!bu23tr346NetworkScope);
       const date = localDateKey(new Date());
 
       // BU23OH: identical admission/enrichment for partial and final guide rows.
@@ -3669,7 +3706,7 @@ const timelineStart = floorHalfHour(now);
         }
         return playableByIdentity;
       };
-      const bu23ohScope = w161bScope();
+      const bu23ohScope = bu23tr346NetworkScope;
       const bu23ohCold = !guideLoadedRef.current && !silent;
       let bu23ohPainted = false;
       let bu23ohLastCount = 0;
@@ -3686,7 +3723,8 @@ const timelineStart = floorHalfHour(now);
         if (!bu23ohCanPaint()) return;
         setChannels(rows);
         guideLoadedRef.current = true;
-        lastGuideLoadAtRef.current = Date.now();
+        // A partial paint is not a completed refresh; retry on focus return.
+        lastGuideLoadAtRef.current = 0;
         setLoading(false);
         bu23ohPainted = true;
         bu23ohLastCount = items.length;
@@ -4739,14 +4777,15 @@ const timelineStart = floorHalfHour(now);
           'channels=' + completedChannels.length);
       }
 
-      // W121ZEPG161B: save only a complete authoritative inventory and
-      // only when account/addon identity is known. Cache failure is nonfatal.
-      if (!w175aNexoDegraded && v788t16jDevicePendingCount === 0 && completedChannels.length > 0 &&
+      // BU23TR346: completed inventory contains only backend-positive or device-passed
+      // rows. Pending native candidates are excluded; persist a separate presentation
+      // snapshot when any are pending. Never renew a degraded Nexo snapshot.
+      if (!w175aNexoDegraded && completedChannels.length > 0 &&
           completedChannels.length <= W161B_MAX_ROWS &&
           generation === loadGenerationRef.current &&
           !w121zlive122Signal.aborted) {
         const scope = w161bScope();
-        if (scope) {
+        if (scope && scope === bu23tr346NetworkScope) {
           // Compact presentation snapshot: retain channel identity/playback item,
           // but NEVER persist the full 8-hour guide schedule per station.
           const compactChannels = completedChannels.map((channel) => ({
@@ -4758,13 +4797,21 @@ const timelineStart = floorHalfHour(now);
             addonId: channel.addonId,
             programs: [] as GuideProgram[],
           }));
-          const record = JSON.stringify({
-            schema: 1, compact: true, scope, savedAt: Date.now(), channels: compactChannels,
-          });
-          if (record.length <= W161D_MAX_CACHE_BYTES) {
-            void W121zEpg161bStorage.setItem(W161B_CACHE_KEY, record)
-              .then(() => console.log('[W121ZEPG161G CACHE] SAVE rows=' + compactChannels.length +
-                ' bytes=' + record.length))
+          const savedAt = Date.now();
+          let startupRows = compactChannels;
+          let startupKey = v788t16jDevicePendingCount === 0 ? W161B_CACHE_KEY : BU23TR346_STARTUP_KEY;
+          let record = JSON.stringify({ schema: 1, compact: true, scope, savedAt, channels: startupRows });
+          if (record.length > W161D_MAX_CACHE_BYTES) {
+            startupRows = compactChannels.filter((row) => v788t8xIsFavorite(v789gFavoriteId(row)));
+            startupKey = BU23TR346_STARTUP_KEY;
+            record = JSON.stringify({ schema: 1, compact: true, scope, savedAt, channels: startupRows });
+          }
+          if (startupRows.length > 0 && record.length <= W161D_MAX_CACHE_BYTES && w161bScope() === scope) {
+            void W121zEpg161bStorage.setItem(startupKey, record)
+              .then(() => console.log('[BU23TR346 STARTUP SAVE]', 'rows=' + startupRows.length,
+                'pendingExcluded=' + v788t16jDevicePendingCount,
+                'kind=' + (startupKey === W161B_CACHE_KEY ? 'complete' : 'verified-only'),
+                'bytes=' + record.length))
               .catch((cacheError: unknown) =>
                 console.warn('[W121ZEPG161D CACHE] save failed', cacheError));
           } else {
@@ -4780,7 +4827,7 @@ const timelineStart = floorHalfHour(now);
           generation === loadGenerationRef.current &&
           !w121zlive122Signal.aborted) {
         const w161amScope = w161bScope();
-        if (w161amScope) {
+        if (w161amScope && w161amScope === bu23tr346NetworkScope) {
           const w161amNow = Date.now();
           const w161amHorizon = w161amNow + 3 * 60 * 60 * 1000;
           const w161amEntries = completedChannels.map((channel) => ({
