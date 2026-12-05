@@ -47,6 +47,11 @@ const W161AM_PROGRAM_MAX_BYTES = 1500 * 1024;
 const W161B_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const W161B_MAX_ROWS = 4000;
 const W161D_MAX_CACHE_BYTES = 2 * 1024 * 1024;
+// BU23TR354: bounded, account-scoped full inventory cache. The existing
+// w121zepg161b:guide:v1 keep-prefix protects the manifest and shards at startup.
+const BU23TR354_FULL_KEY = W161B_CACHE_KEY + ':full:v1';
+const BU23TR354_SHARD_CHARS = 480000;
+const BU23TR354_MAX_SHARDS = 16;
 const w161bScope = (): string | null => {
   const state = useContentStore.getState();
   const uid = String(state.currentUserId || '').trim();
@@ -86,6 +91,83 @@ type GuideChannel = {
   sourceName?: string;
   addonId?: string;
   programs: GuideProgram[];
+};
+
+// Persist original playback/category metadata, not a reduced Favorites-only list.
+// Every chunk is below the old per-value size budget even for non-ASCII text.
+const bu23tr354ReadFull = async (scope: string): Promise<any | null> => {
+  try {
+    const raw = await W121zEpg161bStorage.getItem(BU23TR354_FULL_KEY);
+    if (!raw || raw.length > 32768) return null;
+    const m = JSON.parse(raw);
+    const age = Date.now() - m.savedAt;
+    if (m.schema !== 1 || m.scope !== scope || !Number.isFinite(age) ||
+        age < 0 || age > W161B_MAX_AGE_MS || typeof m.token !== 'string' ||
+        !Number.isInteger(m.parts) || m.parts < 1 || m.parts > BU23TR354_MAX_SHARDS ||
+        !Number.isInteger(m.count) || m.count < 1 || m.count > W161B_MAX_ROWS) return null;
+    const raws = await Promise.all(Array.from({length: m.parts}, (_, i) =>
+      W121zEpg161bStorage.getItem(BU23TR354_FULL_KEY + ':' + i)));
+    const rows: GuideChannel[] = [];
+    const keys = new Set<string>();
+    for (let i = 0; i < raws.length; i++) {
+      const value = raws[i];
+      if (!value || value.length > BU23TR354_SHARD_CHARS) return null;
+      const part = JSON.parse(value);
+      if (part.token !== m.token || part.index !== i || !Array.isArray(part.channels)) return null;
+      for (const row of part.channels) {
+        if (typeof row?.key !== 'string' || !row.key.trim() || keys.has(row.key) ||
+            !String(row?.name || '').trim() || !String(row?.item?.id || '').trim() ||
+            !Array.isArray(row?.programs) || row.programs.length !== 0) return null;
+        keys.add(row.key);
+        rows.push(row);
+        if (rows.length > m.count) return null;
+      }
+    }
+    if (rows.length !== m.count || w161bScope() !== scope) return null;
+    return {schema: 1, compact: true, scope, savedAt: m.savedAt, channels: rows};
+  } catch (error) {
+    console.warn('[BU23TR354 FULL CACHE] read skipped', String(error));
+    return null;
+  }
+};
+
+const bu23tr354SaveFull = async (rows: GuideChannel[], scope: string, savedAt: number,
+    generation: number, stillCurrent: () => boolean) => {
+  if (!rows.length || rows.length > W161B_MAX_ROWS || !stillCurrent()) return;
+  const token = String(savedAt) + ':' + String(generation) + ':' + Math.random().toString(36).slice(2);
+  const parts: string[] = [];
+  let batch: string[] = [];
+  let chars = 0;
+  const flush = () => {
+    if (!batch.length) return;
+    const value = '{"token":' + JSON.stringify(token) + ',"index":' + parts.length +
+      ',"channels":[' + batch.join(',') + ']}';
+    if (value.length > BU23TR354_SHARD_CHARS || parts.length >= BU23TR354_MAX_SHARDS)
+      throw new Error('full inventory exceeds bounded cache budget');
+    parts.push(value);
+    batch = [];
+    chars = 0;
+  };
+  for (const row of rows) {
+    const value = JSON.stringify(row);
+    if (value.length > BU23TR354_SHARD_CHARS - 512) throw new Error('oversized channel row');
+    if (chars + value.length + 1 > BU23TR354_SHARD_CHARS - 512) flush();
+    batch.push(value);
+    chars += value.length + 1;
+  }
+  flush();
+  for (let i = 0; i < parts.length; i++) {
+    if (!stillCurrent()) return;
+    const key = BU23TR354_FULL_KEY + ':' + i;
+    await W121zEpg161bStorage.setItem(key, parts[i]);
+    // Storage adapters may fail silently; never commit a partial manifest.
+    if (await W121zEpg161bStorage.getItem(key) !== parts[i]) throw new Error('shard readback failed');
+  }
+  if (!stillCurrent()) return;
+  const manifest = JSON.stringify({schema: 1, scope, savedAt, token, parts: parts.length, count: rows.length});
+  await W121zEpg161bStorage.setItem(BU23TR354_FULL_KEY, manifest);
+  if (await W121zEpg161bStorage.getItem(BU23TR354_FULL_KEY) !== manifest) throw new Error('manifest readback failed');
+  console.log('[BU23TR354 FULL SAVE]', 'rows=' + rows.length, 'parts=' + parts.length);
 };
 
 // W121ZLIVE172D -- artwork from exact brand names in the audited Free-TV source.
@@ -3369,6 +3451,9 @@ const timelineStart = floorHalfHour(now);
       setLoading(true);
     }
 
+    // Capture cold-start intent BEFORE restoring any cached rows.
+    const bu23tr354Startup = !guideLoadedRef.current && !silent;
+    let bu23tr354Restored = false;
     let bu23tr346Scope = w161bScope();
     try {
       // W121ZEPG161B: rehydrate only a recent, complete snapshot from the
@@ -3401,9 +3486,12 @@ const timelineStart = floorHalfHour(now);
             'scopeReady=' + !!scope);
           if (scope) {
             bu23tr346Scope = scope;
-            const bu23tr346Candidates = await Promise.all([
-              W121zEpg161bStorage.getItem(W161B_CACHE_KEY).catch(() => null),
-              W121zEpg161bStorage.getItem(BU23TR346_STARTUP_KEY).catch(() => null),
+            const [bu23tr346Candidates, bu23tr354Full] = await Promise.all([
+              Promise.all([
+                W121zEpg161bStorage.getItem(W161B_CACHE_KEY).catch(() => null),
+                W121zEpg161bStorage.getItem(BU23TR346_STARTUP_KEY).catch(() => null),
+              ]),
+              bu23tr354ReadFull(scope),
             ]);
             const bu23tr346Valid = (snapshot: any) => {
               const rows = snapshot?.channels;
@@ -3429,14 +3517,21 @@ const timelineStart = floorHalfHour(now);
                 return { raw, index, snapshot };
               } catch { return { raw, index, snapshot: null }; }
             });
-            const bu23tr346Chosen = bu23tr346Parsed.filter((entry) => bu23tr346Valid(entry.snapshot))
+            const bu23tr354Legacy = bu23tr346Parsed.filter((entry) => bu23tr346Valid(entry.snapshot))
               .sort((a, b) => b.snapshot.savedAt - a.snapshot.savedAt)[0];
+            // A same-refresh Favorites fallback must not win over the full verified inventory.
+            const bu23tr346Chosen = bu23tr346Valid(bu23tr354Full) &&
+              (!bu23tr354Legacy || bu23tr354Full.savedAt >= bu23tr354Legacy.snapshot.savedAt)
+              ? { raw: null, index: 2, snapshot: bu23tr354Full }
+              : bu23tr354Legacy;
+            console.log('[BU23TR354 FULL CACHE]', 'hit=' + (bu23tr346Chosen?.index === 2),
+              'rows=' + (bu23tr346Chosen?.snapshot?.channels?.length || 0));
             const raw = bu23tr346Chosen?.raw || bu23tr346Candidates[0];
             const snapshot = bu23tr346Chosen?.snapshot || bu23tr346Parsed[0].snapshot;
             const rows = snapshot?.channels;
             const valid = bu23tr346Valid(snapshot);
             console.log('[BU23TR346 STARTUP CACHE]', 'valid=' + valid,
-              'kind=' + (bu23tr346Chosen?.index === 1 ? 'verified-only' : 'complete'));
+              'kind=' + (bu23tr346Chosen?.index === 2 ? 'full-verified' : bu23tr346Chosen?.index === 1 ? 'verified-only' : 'complete'));
             // W121ZEPG161K: log the exact reason for a rejected cached guide.
             // Diagnostics only: do not alter the admission predicate.
             const w161kBadRows = Array.isArray(rows) ? rows.reduce((totals: any, row: any) => {
@@ -3519,6 +3614,7 @@ const timelineStart = floorHalfHour(now);
                 console.log('[BU23TR346 STARTUP CACHE] scope changed before paint; skipped');
               } else {
               setChannels(w161amRows);
+              bu23tr354Restored = true;
               guideLoadedRef.current = true;
               setLoading(false);
               console.log('[W121ZEPG161G CACHE] HIT rows=' + rows.length +
@@ -3527,7 +3623,7 @@ const timelineStart = floorHalfHour(now);
               // Show cached stations immediately, then recover current EPG data.
               // Do not let a cache HIT indefinitely suppress authoritative EPG.
               console.log('[W121ZEPG161AI EPG] cached stations displayed; authoritative refresh scheduled');
-              await new Promise<void>((resolve) => setTimeout(resolve, 1800));
+              // Do not artificially delay the background inventory after a cache hit.
               if (generation !== loadGenerationRef.current || w121zlive122Signal.aborted) {
                 console.log('[W121ZEPG161AI EPG] background refresh cancelled');
                 return;
@@ -3707,7 +3803,7 @@ const timelineStart = floorHalfHour(now);
         return playableByIdentity;
       };
       const bu23ohScope = bu23tr346NetworkScope;
-      const bu23ohCold = !guideLoadedRef.current && !silent;
+      const bu23ohCold = bu23tr354Startup;
       let bu23ohPainted = false;
       let bu23ohLastCount = 0;
       const bu23ohEpg = new Map<string, any>();
@@ -3721,7 +3817,28 @@ const timelineStart = floorHalfHour(now);
         rows.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined,
           { sensitivity: 'base', numeric: true }));
         if (!bu23ohCanPaint()) return;
-        setChannels(rows);
+        // Merge positive arrivals into the scope-matched cached guide. Do not
+        // replace the complete cache with the first provider page; the final
+        // authoritative commit still removes invalid or absent rows.
+        const retain = bu23tr354Restored || bu23ohPainted;
+        setChannels((current) => {
+          if (!bu23ohCanPaint()) return current;
+          if (!retain) return rows;
+          const identity = (row: GuideChannel) => String(row.addonId || '') + ':' +
+            String(row.item?.id || row.item?.imdb_id || '');
+          const merged = new Map<string, GuideChannel>();
+          for (const row of current) merged.set(identity(row), row);
+          for (const row of rows) {
+            const key = identity(row);
+            const old = merged.get(key);
+            merged.set(key, old ? { ...row, key: old.key,
+              programs: row.programs.length ? row.programs : old.programs } : row);
+          }
+          const result = Array.from(merged.values()).sort((a, b) => String(a.name || '').localeCompare(
+            String(b.name || ''), undefined, {sensitivity: 'base', numeric: true}));
+          console.log('[BU23TR354 MERGE]', 'rows=' + result.length, 'incoming=' + rows.length);
+          return result;
+        });
         guideLoadedRef.current = true;
         // A partial paint is not a completed refresh; retry on focus return.
         lastGuideLoadAtRef.current = 0;
@@ -3961,7 +4078,7 @@ const timelineStart = floorHalfHour(now);
 
             // The backend-positive rows are the same inputs used by final admission.
             // Do not expose rawDeviceCheck candidates or publish partial addon counts.
-            if (!bu23ohPainted || page?.done === true ||
+            if (!bu23ohPainted || rawPlayable.length - bu23ohLastCount >= 800 || page?.done === true ||
                 (Number.isInteger(Number(page?.nextSourceIndex)) && Number(page?.nextSourceIndex) !== sourceIndex)) {
               bu23ohPaint(rawPlayable, 'inventory-page');
             }
@@ -4802,6 +4919,11 @@ const timelineStart = floorHalfHour(now);
           let startupKey = v788t16jDevicePendingCount === 0 ? W161B_CACHE_KEY : BU23TR346_STARTUP_KEY;
           let record = JSON.stringify({ schema: 1, compact: true, scope, savedAt, channels: startupRows });
           if (record.length > W161D_MAX_CACHE_BYTES) {
+            // Keep the small fallback until full-shard write succeeds. Both
+            // records carry the same scope/timestamp, so full wins on restore.
+            void bu23tr354SaveFull(compactChannels, scope, savedAt, generation, () =>
+              generation === loadGenerationRef.current && !w121zlive122Signal.aborted && w161bScope() === scope)
+              .catch((error: unknown) => console.warn('[BU23TR354 FULL SAVE] skipped', String(error)));
             startupRows = compactChannels.filter((row) => v788t8xIsFavorite(v789gFavoriteId(row)));
             startupKey = BU23TR346_STARTUP_KEY;
             record = JSON.stringify({ schema: 1, compact: true, scope, savedAt, channels: startupRows });
