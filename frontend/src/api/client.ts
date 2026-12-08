@@ -1085,7 +1085,7 @@ export const api = {
         }
       }
       console.log('[BU23TR277 OWNER ROUTE]', 'relay=' + preferred.length, 'other=' + other.length);
-      return preferred.length ? { ...payload, streams: [...preferred, ...other] } : payload;
+      return preferred.length ? { ...payload, streams: tr525Order([...preferred, ...other], addonId, type, id) } : payload;
       });
     },
     getAllStreams: async (type: string, id: string, onProgress?: (streams: Stream[]) => void): Promise<{ streams: Stream[]; discoveryStatus?: { backend: 'success' | 'empty' | 'failed'; torrentio: 'success' | 'empty' | 'failed'; tpb: 'success' | 'empty' | 'failed'; hadFailure: boolean; authoritativeEmpty: boolean } }> => {
@@ -1965,12 +1965,13 @@ type Tr325Payload = {streams: Stream[]};
 let tr325Scope = '';
 let tr325ReadScope: (() => string | null) | null = null;
 let tr325Groups = new Map<string, Tr325Source[]>();
+let tr565Preferred = new Map<string, string>();
 let tr325Cooldown = new Map<string, number>();
 let tr325Selected = new Map<string, {source: string; urls: string[]}>();
 const tr325Key = (a: string, i: string) => JSON.stringify([a,i]);
 const tr325SafeId = (s: string) => /^[A-Za-z0-9._:-]{1,256}$/.test(s);
 const tr325Name = (s: unknown) => String(s || '').trim().toLowerCase().replace(/\s+/g,' ');
-function tr325Clear() { tr325Scope=''; tr325ReadScope=null; tr325Groups.clear(); tr325Cooldown.clear(); tr325Selected.clear(); }
+function tr325Clear() { tr325Scope=''; tr325ReadScope=null; tr325Groups.clear(); tr565Preferred.clear(); tr325Cooldown.clear(); tr325Selected.clear(); }
 function tr325Register(rows: any[], readScope: () => string | null) {
   const scope = readScope();
   if (!scope || !Array.isArray(rows)) { tr325Clear(); return; }
@@ -1998,6 +1999,47 @@ function tr325Register(rows: any[], readScope: () => string | null) {
         Array.from(bucket.keys()).some(k=>membership.get(k)?.size!==1)) continue;
     for (const [key] of bucket) next.set(key,members);
   }
+  // BU23TR565: a missing TVG ID is not a name-only match. Both independently
+  // supplied addon identifiers must corroborate the complete displayed name.
+  // Keep the scope and ambiguity checks, and do not infer other providers' IDs.
+  const aliases = new Map<string, Map<string, {source:Tr325Source; tvg:string; valid:boolean}>>();
+  const aliasNames = new Map<string, Set<string>>();
+  const canonical = (v:string) => /^[a-z0-9 ._'’&()-]+$/i.test(v) ? v.toLowerCase().replace(/[^a-z0-9]/g,'') : '';
+  for (const row of rows) {
+    const item = row?.item || {};
+    const addonId = String(row?.addonId || '').trim();
+    if (addonId !== 'org.plutotv' && addonId !== 'com.stremtv.us') continue;
+    const id = String(item.imdb_id || item.id || '').trim();
+    const name = tr325Name(row?.name);
+    const station = canonical(name);
+    if (station.length < 4 || !tr325SafeId(id)) continue;
+    const alias = addonId === 'org.plutotv'
+      ? (/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(id) ? id : '')
+      : (/^stremtv-us:([a-z0-9]+)\.us$/i.exec(id)?.[1] || '');
+    const key = tr325Key(addonId,id);
+    const tvg = String(item.tvgId || item.tvg_id || item.behaviorHints?.tvgId || item.epgId || '').trim();
+    const b = aliases.get(station) || new Map<string,{source:Tr325Source; tvg:string; valid:boolean}>();
+    const previous = b.get(key);
+    b.set(key,{source:{addonId,id},tvg:previous?.tvg || tvg,valid:(!previous || previous.valid) && canonical(alias)===station});
+    aliases.set(station,b);
+    const names = aliasNames.get(key) || new Set<string>(); names.add(station); aliasNames.set(key,names);
+  }
+  const preferred = new Map<string,string>();
+  let aliasPairs = 0;
+  for (const b of aliases.values()) {
+    const members = Array.from(b.values());
+    if (members.length !== 2 || members.some(m=>!m.valid || !!m.tvg) ||
+        Array.from(b.keys()).some(k=>next.has(k) || membership.has(k) || aliasNames.get(k)?.size!==1)) continue;
+    const pluto = members.find(m=>m.source.addonId==='org.plutotv')?.source;
+    const strem = members.find(m=>m.source.addonId==='com.stremtv.us')?.source;
+    if (!pluto || !strem) continue;
+    const pk=tr325Key(pluto.addonId,pluto.id), sk=tr325Key(strem.addonId,strem.id);
+    if (/^(?:00s-replay|62ba60f059624e000781c436)$/i.test(pluto.id)) continue;
+    next.set(pk,[pluto,strem]); next.set(sk,[pluto,strem]);
+    preferred.set(pk,sk); aliasPairs++;
+  }
+  tr565Preferred=preferred;
+  console.log('[BU23TR565 ALIAS INVENTORY]', 'pairs='+aliasPairs);
   tr325Groups=next;
   for (const key of tr325Selected.keys()) {
     const selected=tr325Selected.get(key);
@@ -2022,7 +2064,7 @@ async function tr325Select(addonId: string,type: string,id: string,failedUrl: st
     tr325Selected.delete(key);
     console.log('[BU23TR325 SOURCE COOLDOWN]', 'reason=active-source-failure');
   }
-  const preferred=tr325Selected.get(key)?.source || key;
+  const preferred=tr325Selected.get(key)?.source || tr565Preferred.get(key) || key;
   const sorted=group.slice().sort((a,b)=>Number(tr325Key(b.addonId,b.id)===preferred)-Number(tr325Key(a.addonId,a.id)===preferred) || Number(tr325Key(b.addonId,b.id)===key)-Number(tr325Key(a.addonId,a.id)===key));
   // A cooled owner remains a last resort; no more than two alternate requests.
   const eligible=sorted.filter(s=>(tr325Cooldown.get(tr325Key(s.addonId,s.id))||0)<=Date.now());
@@ -2060,4 +2102,20 @@ async function tr325Select(addonId: string,type: string,id: string,failedUrl: st
   if (!ownerTried) return owner();
   if (ownerError) throw ownerError;
   return original || {streams:[]};
+}
+
+function tr525Order(streams: any[], addon: string, type: string, id: string): any[] {
+  if (addon !== 'org.plutotv' || type !== 'tv' || !id || /00s-replay|62ba60f059624e000781c436/i.test(id)) return streams;
+  const direct = (v: unknown) => typeof v === 'string' && /^https:\/\/(?:[a-z0-9-]+\.)+pluto\.tv(?::443)?\/[^?#\s\\]*stitch\/hls\/[^?#\s\\]*\.m3u8(?:\?[^#\s\\]*)?$/i.test(v);
+  const relay = (v: unknown) => typeof v === 'string' && /^https:\/\/api\.privastreamsolutions\.com\/api\/live\/pluto\/master\.m3u8\?token=[^&#\s]+$/i.test(v);
+  const marked = streams.filter(s => s?.bu23tr522PairedRelay === true);
+  if (!marked.length) return streams;
+  const pairs = marked.map(r => ({r, ds: streams.filter(d => d !== r && d?.bu23tr522PairedRelay !== true && d?.url === r.directUrl && direct(d.url))}));
+  if (pairs.some(p => !relay(p.r.url) || p.ds.length !== 1) || new Set(pairs.map(p=>p.ds[0])).size !== pairs.length) return streams;
+  const out = streams.slice();
+  for (const p of pairs) {
+    const d = p.ds[0];
+    if (out.indexOf(d) > out.indexOf(p.r)) { out.splice(out.indexOf(d),1); out.splice(out.indexOf(p.r),0,d); }
+  }
+  return out;
 }

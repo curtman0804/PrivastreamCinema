@@ -52,6 +52,8 @@ const W161D_MAX_CACHE_BYTES = 2 * 1024 * 1024;
 const BU23TR354_FULL_KEY = W161B_CACHE_KEY + ':full:v1';
 const BU23TR354_SHARD_CHARS = 480000;
 const BU23TR354_MAX_SHARDS = 16;
+// BU23TR575: only complete snapshots may seed the guide and source registry.
+const tr575CompleteCacheKind = (index: number | undefined): boolean => index === 0 || index === 2;
 const w161bScope = (): string | null => {
   const state = useContentStore.getState();
   const uid = String(state.currentUserId || '').trim();
@@ -2680,6 +2682,7 @@ const v788qPreferredFocusArmedRef =
   const w121zlive122GuideAbortRef =
     useRef<any>(null);
   const v788t10gRefreshResultRef = useRef<GuideChannel[] | null>(null);
+  const tr565RouteRowsRef = useRef<{scope:string; rows:GuideChannel[]} | null>(null);
 
   // V785A_LIVE_GUIDE_PERSIST
   // Keep the already-rendered guide resident while /player sits above it.
@@ -3451,8 +3454,6 @@ const timelineStart = floorHalfHour(now);
       setLoading(true);
     }
 
-    // Capture cold-start intent BEFORE restoring any cached rows.
-    const bu23tr354Startup = !guideLoadedRef.current && !silent;
     let bu23tr354Restored = false;
     let bu23tr346Scope = w161bScope();
     try {
@@ -3517,7 +3518,7 @@ const timelineStart = floorHalfHour(now);
                 return { raw, index, snapshot };
               } catch { return { raw, index, snapshot: null }; }
             });
-            const bu23tr354Legacy = bu23tr346Parsed.filter((entry) => bu23tr346Valid(entry.snapshot))
+            const bu23tr354Legacy = bu23tr346Parsed.filter((entry) => tr575CompleteCacheKind(entry.index) && bu23tr346Valid(entry.snapshot))
               .sort((a, b) => b.snapshot.savedAt - a.snapshot.savedAt)[0];
             // A same-refresh Favorites fallback must not win over the full verified inventory.
             const bu23tr346Chosen = bu23tr346Valid(bu23tr354Full) &&
@@ -3529,7 +3530,7 @@ const timelineStart = floorHalfHour(now);
             const raw = bu23tr346Chosen?.raw || bu23tr346Candidates[0];
             const snapshot = bu23tr346Chosen?.snapshot || bu23tr346Parsed[0].snapshot;
             const rows = snapshot?.channels;
-            const valid = bu23tr346Valid(snapshot);
+            const valid = tr575CompleteCacheKind(bu23tr346Chosen?.index) && bu23tr346Valid(snapshot);
             console.log('[BU23TR346 STARTUP CACHE]', 'valid=' + valid,
               'kind=' + (bu23tr346Chosen?.index === 2 ? 'full-verified' : bu23tr346Chosen?.index === 1 ? 'verified-only' : 'complete'));
             // W121ZEPG161K: log the exact reason for a rejected cached guide.
@@ -3613,6 +3614,11 @@ const timelineStart = floorHalfHour(now);
               if (w161bScope() !== scope) {
                 console.log('[BU23TR346 STARTUP CACHE] scope changed before paint; skipped');
               } else {
+              // BU23TR575: both complete cache formats seed routing before presentation.
+              if (tr575CompleteCacheKind(bu23tr346Chosen?.index) && scope) {
+                tr565RouteRowsRef.current = {scope, rows:w161amRows};
+                console.log('[BU23TR575 ROUTE READY]', 'origin=cache', 'rows=' + w161amRows.length);
+              }
               setChannels(w161amRows);
               bu23tr354Restored = true;
               guideLoadedRef.current = true;
@@ -3803,7 +3809,11 @@ const timelineStart = floorHalfHour(now);
         return playableByIdentity;
       };
       const bu23ohScope = bu23tr346NetworkScope;
-      const bu23ohCold = bu23tr354Startup;
+      // BU23TR575: do not publish partial provider pages. The final inventory +
+      // EPG barrier (or a validated complete cache) owns initial presentation.
+      // Keep the previous early-paint code dormant for a narrowly scoped change.
+      const bu23ohCold = false;
+      console.log('[BU23TR575 UNIFIED GUIDE]', 'partialPaint=false');
       let bu23ohPainted = false;
       let bu23ohLastCount = 0;
       const bu23ohEpg = new Map<string, any>();
@@ -4831,6 +4841,11 @@ const timelineStart = floorHalfHour(now);
 
       v788t10gRefreshResultRef.current =
         completedChannels;
+      tr565RouteRowsRef.current = bu23tr346NetworkScope && w161bScope() === bu23tr346NetworkScope &&
+        generation === loadGenerationRef.current && !w121zlive122Signal.aborted
+        ? {scope:bu23tr346NetworkScope, rows:completedChannels} : null;
+      console.log('[BU23TR575 ROUTE READY]', 'origin=network',
+        'rows=' + (tr565RouteRowsRef.current?.rows.length || 0));
 
       setChannels(
         completedChannels
@@ -5241,6 +5256,7 @@ const timelineStart = floorHalfHour(now);
         );
 
         v788t10gRefreshResultRef.current = null;
+        tr565RouteRowsRef.current = null;
 
         void (async () => {
           await Promise.all([
@@ -5492,7 +5508,7 @@ const timelineStart = floorHalfHour(now);
     try {
       // BU23TR325: register routing metadata only; no guide or EPG mutation.
       api.addons.registerLiveSourceInventory(
-        (Array.isArray(v788t10gRefreshResultRef.current) ? v788t10gRefreshResultRef.current : [])
+        (tr565RouteRowsRef.current && tr565RouteRowsRef.current.scope === w161bScope() ? tr565RouteRowsRef.current.rows : [])
           .filter((entry) => !w121z148cIsQuarantined(entry) && !w121z147dConfirmedDead(entry)),
         w161bScope
       );

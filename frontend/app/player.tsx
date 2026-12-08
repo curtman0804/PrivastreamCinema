@@ -1120,7 +1120,16 @@ export default function PlayerScreen() {
         const _bu23tr299Prior = _bu23tr227DirectRecoveryRef.current;
         const _bu23tr299Started = playbackStartedRef.current || reason === 'buffer-stall' || (!!_bu23tr299Prior && _bu23tr299Prior.addonId === liveAddonId && _bu23tr299Prior.contentId === liveContentId && _bu23tr299Prior.uri === _bu23tr299Current);
         const _bu23tr299Alternate = _bu23tr299Scope && _bu23tr299Reason && _bu23tr299Offer && !!_bu23tr299Direct && _bu23tr299Started && typeof videoRef.current?.reloadSourceAsync === 'function' && (_bu23tr299IsRelay(_bu23tr299Current) || _bu23tr299IsDirect(_bu23tr299Current));
-        const nextUrl = _bu23tr299Alternate ? _bu23tr299Direct : (
+        function choosePairedRelay(streams: any[], current: string, addon: string, id: string, reason: string) {
+          const direct = (v: string) => /^https:\/\/(?:[a-z0-9-]+\.)+pluto\.tv(?::443)?\/[^?#\s\\]*stitch\/hls\/[^?#\s\\]*\.m3u8(?:\?[^#\s\\]*)?$/i.test(v);
+          const relay = (v: string) => /^https:\/\/api\.privastreamsolutions\.com\/api\/live\/pluto\/master\.m3u8\?token=[^&#\s]+$/i.test(v);
+          if (addon !== 'org.plutotv' || !id || /00s-replay|62ba60f059624e000781c436/i.test(id) || !['native-source-error','buffer-stall','progress-stall'].includes(reason) || !(direct(current)||relay(current))) return '';
+          const pairs = streams.filter(s => s && s.bu23tr522PairedRelay === true && relay(String(s.url||'')) && direct(String(s.directUrl||'')) && streams.some(d => d && d.url === s.directUrl));
+          if (pairs.length !== 1) return '';
+          return pairs[0].url;
+        }
+        const _bu23tr522Relay = choosePairedRelay(streams, _bu23tr299Current, liveAddonId, liveContentId, reason);
+        const nextUrl = _bu23tr299Alternate ? _bu23tr299Direct : _bu23tr522Relay || (
           candidates.find((streamUrl: string) =>
             /\.m3u8(?:[?#]|$)/i.test(streamUrl)
           ) ||
