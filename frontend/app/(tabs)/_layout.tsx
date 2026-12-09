@@ -3,7 +3,8 @@ import { useEffect, useRef } from 'react';
 import { Tabs, usePathname, useRouter } from 'expo-router';
 import { useBU23ISAppActiveHealth } from '../../src/liveAddonAppActiveHealth'; // BU23IS_APP_ACTIVE_HEALTH_OWNER
 import { Ionicons } from '@expo/vector-icons';
-import { StyleSheet, Platform, View, useWindowDimensions, Pressable, BackHandler, ToastAndroid, findNodeHandle, DeviceEventEmitter } from 'react-native';
+import { StyleSheet, Platform, View, useWindowDimensions, Pressable, BackHandler, ToastAndroid, findNodeHandle, DeviceEventEmitter, TVFocusGuideView } from 'react-native';
+import { BottomTabBar, type BottomTabBarProps } from '../../node_modules/expo-router/node_modules/@react-navigation/bottom-tabs/lib/module/index.js';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ensurePrivastreamTunnel } from '../../src/native/privastreamTunnelGate';
 
@@ -27,6 +28,35 @@ function _v261Subscribe(fn: () => void) {
     const i = _v261Listeners.indexOf(fn);
     if (i >= 0) _v261Listeners.splice(i, 1);
   };
+}
+
+// BU23TR594: tray entry follows the committed navigation state, not geometry.
+function bu23tr594TrayDestination(name: string | undefined, tags: Record<string, number>): number[] {
+  const tag = name && _v261TabOrder.includes(name) ? tags[name] : 0;
+  return typeof tag === 'number' && Number.isInteger(tag) && tag > 0 ? [tag] : [];
+}
+
+function BU23TR594TabBar(props: BottomTabBarProps) {
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const unsubscribe = _v261Subscribe(() => refresh(n => n + 1));
+    // Registrations may already have occurred before the parent effect ran.
+    refresh(n => n + 1);
+    return unsubscribe;
+  }, []);
+  const activeName = props.state.routes[props.state.index]?.name;
+  if (Platform.OS !== 'android' || !Platform.isTV) {
+    return <BottomTabBar {...props} />;
+  }
+  // The guide redirects entry only; no trapFocus and no navigation/onPress.
+  return (
+    <TVFocusGuideView
+      style={{ alignSelf: 'stretch', flexShrink: 0 }}
+      destinations={bu23tr594TrayDestination(activeName, _v261Tags)}
+    >
+      <BottomTabBar {...props} />
+    </TVFocusGuideView>
+  );
 }
 
 export default function TabsLayout() {
@@ -142,7 +172,8 @@ export default function TabsLayout() {
   }
   return (
     <Tabs
-      screenOptions={{
+      tabBar={props => <BU23TR594TabBar {...props} />}
+      screenOptions={({ route }) => ({
         // PATCH_V14B_FREEZE_ON_BLUR_TABS
         // PATCH_V40_NO_FREEZE ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â keep Discover mounted; back returns instantly.
         freezeOnBlur: false,
@@ -179,17 +210,7 @@ export default function TabsLayout() {
             useRef(false);
           const [, _force] = useState(0);
 // Figure out which tab this button represents.
-          const blob = String(
-            (props.accessibilityLabel || '') + ' ' +
-            (props.to || '') + ' ' +
-            (props.href || '') + ' ' +
-            (props.route?.name || '') + ' ' +
-            (props.target || '')
-          ).toLowerCase();
-          let myName: string = '';
-          for (const n of _v261TabOrder) {
-            if (blob.indexOf(n) !== -1) { myName = n; break; }
-          }
+          const myName = route.name; // BU23TR594: exact navigator route identity
           const myIdx = _v261TabOrder.indexOf(myName);
           const isFirst = myIdx === 0;
           const isLast = myIdx === _v261TabOrder.length - 1;
@@ -319,7 +340,7 @@ export default function TabsLayout() {
               /* v238 ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â cold-boot focus lands on the Discover tab button.
                  Without this, no element claimed initial TV focus and the
                  selector ring was invisible until the user pressed a key. */
-              hasTVPreferredFocus={isFirst}
+              hasTVPreferredFocus={isFirst && props.accessibilityState?.selected !== false}
               onLayout={grabTag}
               onFocus={() => {
                 setIsFocused(true);
@@ -352,7 +373,7 @@ export default function TabsLayout() {
             />
           );
         },
-      }}
+      })}
     >
       <Tabs.Screen
         name="livetv"

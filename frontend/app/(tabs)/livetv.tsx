@@ -2481,14 +2481,9 @@ useTVEventHandler((event: any) => {
 
       return;
     }
-    if (
-      type === 'down' &&
-      row != null &&
-      row === v788t8cChannelCountRef.current - 1
-    ) {
-      setTimeout(v788t8cFocusTray, 0);
-      return;
-    }
+    // BU23TR587: DOWN at the bottom of the guide must never request tray focus.
+    // Let the existing native vertical navigation own focus, and fall through
+    // to the non-LEFT cleanup below so no pending LEFT tray timer can fire.
 
     // V789K_SINGLE_VS_DOUBLE_LEFT
     if (
