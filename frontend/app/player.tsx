@@ -9833,14 +9833,19 @@ const response = await api.subtitles.get(cType, cId + (_v417_hint ? ('?release='
                     {isLive === 'true' && logo ? (
                       <Image
                         source={{ uri: logo }}
-                        style={styles.liveStationLogo}
+                        style={[styles.liveStationLogo, width >= 640 && styles.tr583WideStationLogo]}
                         resizeMode="contain"
                       />
                     ) : null}
                   </View>
                   
                   {/* V787D_LIVE_NOW_PLAYING */}
-                  <View style={styles.titleCenterWrap} pointerEvents="none">
+                  <View
+                    style={isLive === 'true' && logo && width >= 640
+                      ? styles.tr583WideTitleCenterWrap
+                      : styles.titleCenterWrap}
+                    pointerEvents="none"
+                  >
                     {isLive === 'true' ? (
                       _v787LiveNowPlaying?.title ? (
                         <Text
@@ -10825,6 +10830,20 @@ const styles = StyleSheet.create({
     width: 48,
     height: 48,
     marginLeft: 12,
+  },
+  // TR583: keep the Live TV logo, title and top buttons on the same centerline.
+  tr583WideStationLogo: {
+    width: 96,
+    height: 72,
+  },
+  tr583WideTitleCenterWrap: {
+    position: 'absolute',
+    left: 176,
+    right: 176,
+    top: 16,
+    bottom: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   titleCenterWrap: {
     position: 'absolute',
