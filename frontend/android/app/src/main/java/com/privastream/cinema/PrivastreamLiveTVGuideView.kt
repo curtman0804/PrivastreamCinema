@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
+import com.bumptech.glide.request.target.DrawableImageViewTarget
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
@@ -671,7 +673,22 @@ class PrivastreamLiveTVGuideView(
     // BU23OJ: RN can retain its outer layout while a native RecyclerView's
     // adapter changes. Complete the pending child layout at its existing
     // bounds, without remounting the guide, scrolling or requesting focus.
-    private fun bu23ojApplyGuideLayout() {
+    // BU23TR599: image completion can occur after RN has committed its outer
+    // layout. Coalesce visible-logo refreshes into one native frame.
+    private var tr599LogoLayoutQueued = false
+    private fun tr599ScheduleLogoLayout() {
+        if (tr599LogoLayoutQueued) return
+        tr599LogoLayoutQueued = true
+        recycler.postOnAnimation {
+            tr599LogoLayoutQueued = false
+            if (recycler.isAttachedToWindow) {
+                bu23ojApplyGuideLayout(true)
+                recycler.postInvalidateOnAnimation()
+                android.util.Log.d("BU23TR599", "LOGO_LAYOUT_REFRESH")
+            }
+        }
+    }
+    private fun bu23ojApplyGuideLayout(force: Boolean = false) {
         val w = recycler.width
         val h = recycler.height
         if (!recycler.isAttachedToWindow || w <= 0 || h <= 0 ||
@@ -680,7 +697,7 @@ class PrivastreamLiveTVGuideView(
             return
         }
         val pending = recycler.hasPendingAdapterUpdates() || recycler.isLayoutRequested
-        if (pending) {
+        if (pending || force) {
             // Request layout, then honor it locally because the React parent
             // need not change dimensions when schedules are updated.
             recycler.requestLayout()
@@ -2813,22 +2830,22 @@ class PrivastreamLiveTVGuideView(
                 Glide.with(holder.logo)
                     .load(item.logo)
                     .dontAnimate()
-                    .priority(Priority.LOW)
-                    .placeholder(
-                        ColorDrawable(
-                            Color.TRANSPARENT
-                        )
-                    )
-                    .error(
-                        ColorDrawable(
-                            Color.TRANSPARENT
-                        )
-                    )
+                    .priority(Priority.HIGH)
+                    .placeholder(R.drawable.pstv_live_tv_incognito_fallback)
+                    .error(R.drawable.pstv_live_tv_incognito_fallback)
                     .override(
                         px(80f),
                         px(44f)
                     )
-                    .into(holder.logo)
+                    .into(object : DrawableImageViewTarget(holder.logo) {
+                        override fun setResource(resource: Drawable?) {
+                            super.setResource(resource)
+                            if (resource != null) {
+                                view.postInvalidateOnAnimation()
+                                tr599ScheduleLogoLayout()
+                            }
+                        }
+                    })
             }
 
             // W121ZSY15A_SELECTOR_DIAG

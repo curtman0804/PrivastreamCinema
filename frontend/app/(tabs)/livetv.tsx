@@ -30,6 +30,41 @@ import {
   v176iRegisterGetter,
 } from '../../src/components/ContentCard';
 
+// BU23TR599: a complete station cache is not a current schedule snapshot.
+function tr599CurrentSchedule(rows: GuideChannel[], now: number): boolean {
+  return rows.some(row => row.programs.some(p => {
+    const start = Date.parse(p.startTime), end = Date.parse(p.endTime);
+    return typeof p.title === 'string' && !!p.title.trim() && start <= now && now < end;
+  }));
+}
+function tr599HydrateCachedGuide(rows: GuideChannel[], payload: any, now: number): GuideChannel[] {
+  const byIdentity = new Map<string, any>();
+  for (const provider of (Array.isArray(payload?.providers) ? payload.providers : [])) {
+    const addon = String(provider?.addonId || '').trim();
+    if (!addon) continue;
+    for (const channel of (Array.isArray(provider?.channels) ? provider.channels : [])) {
+      const id = String(channel?.id || '').trim();
+      if (!id) continue;
+      const programs = (Array.isArray(channel.programs) ? channel.programs : []).filter((p: any) => {
+        const start = Date.parse(p?.startTime), end = Date.parse(p?.endTime);
+        return typeof p?.title === 'string' && !!p.title.trim() && Number.isFinite(start) && end > start && end > now;
+      });
+      const key = `${addon}:${id}`;
+      const previous = byIdentity.get(key);
+      if (!previous || programs.length > previous.programs.length) byIdentity.set(key, {programs, logo: channel.logo});
+    }
+  }
+  return rows.map(row => {
+    const key = `${String(row.addonId || '').trim()}:${String(row.item?.id || row.item?.imdb_id || '').trim()}`;
+    const matched = byIdentity.get(key);
+    const existing = row.programs.filter(p => Date.parse(p.endTime) > now && Date.parse(p.endTime) > Date.parse(p.startTime));
+    const incoming = matched?.programs || [];
+    const programs = incoming.length ? incoming : existing;
+    const logo = row.logo || (row.addonId !== 'community.nexotv' && typeof matched?.logo === 'string' && /^https?:\/\//i.test(matched.logo) ? matched.logo : row.logo);
+    return {...row, logo, programs};
+  });
+}
+
 // W121ZEPG161B - conservative warm-start guide cache.
 // The authoritative live inventory and EPG refresh remain unchanged.
 const W161B_CACHE_KEY = 'w121zepg161b:guide:v1';
@@ -3450,6 +3485,19 @@ const timelineStart = floorHalfHour(now);
     }
 
     let bu23tr354Restored = false;
+    let tr599DeferredCache: {scope: string; rows: GuideChannel[]} | null = null;
+    const tr599PublishCache = (scope: string, rows: GuideChannel[]) => {
+      if (generation !== loadGenerationRef.current || w121zlive122Signal.aborted || w161bScope() !== scope) return false;
+      tr565RouteRowsRef.current = {scope, rows};
+      console.log('[BU23TR575 ROUTE READY]', 'origin=cache', 'rows=' + rows.length);
+      setChannels(rows);
+      bu23tr354Restored = true;
+      guideLoadedRef.current = true;
+      setLoading(false);
+      console.log('[BU23TR599 CACHE COMMIT]', 'rows=' + rows.length,
+        'scheduled=' + rows.filter(row => row.programs.length > 0).length);
+      return true;
+    };
     let bu23tr346Scope = w161bScope();
     try {
       // W121ZEPG161B: rehydrate only a recent, complete snapshot from the
@@ -3611,19 +3659,21 @@ const timelineStart = floorHalfHour(now);
               } else {
               // BU23TR575: both complete cache formats seed routing before presentation.
               if (tr575CompleteCacheKind(bu23tr346Chosen?.index) && scope) {
-                tr565RouteRowsRef.current = {scope, rows:w161amRows};
-                console.log('[BU23TR575 ROUTE READY]', 'origin=cache', 'rows=' + w161amRows.length);
+                if (tr599CurrentSchedule(w161amRows, Date.now())) {
+                  tr599PublishCache(scope, w161amRows);
+                } else {
+                  // Preserve complete playable membership but wait for the already
+                  // planned EPG request, not the slower full inventory refresh.
+                  tr599DeferredCache = {scope, rows: w161amRows};
+                  console.log('[BU23TR599 CACHE DEFER]', 'rows=' + w161amRows.length);
+                }
               }
-              setChannels(w161amRows);
-              bu23tr354Restored = true;
-              guideLoadedRef.current = true;
-              setLoading(false);
               console.log('[W121ZEPG161G CACHE] HIT rows=' + rows.length +
                 ' restoreMs=' + (Date.now() - w161gCacheStart));
               // W121ZEPG161AI: The compact cache deliberately has programs: [].
               // Show cached stations immediately, then recover current EPG data.
               // Do not let a cache HIT indefinitely suppress authoritative EPG.
-              console.log('[W121ZEPG161AI EPG] cached stations displayed; authoritative refresh scheduled');
+              console.log('[W121ZEPG161AI EPG] cache evaluated; authoritative refresh scheduled');
               // Do not artificially delay the background inventory after a cache hit.
               if (generation !== loadGenerationRef.current || w121zlive122Signal.aborted) {
                 console.log('[W121ZEPG161AI EPG] background refresh cancelled');
@@ -4195,6 +4245,13 @@ const timelineStart = floorHalfHour(now);
         w121zlive122Signal
       );
       void w171iEpgPromise.then((epgPayload: any) => {
+        if (tr599DeferredCache) {
+          const pending = tr599DeferredCache;
+          tr599DeferredCache = null;
+          const hydrated = tr599HydrateCachedGuide(pending.rows, epgPayload, Date.now());
+          tr599PublishCache(pending.scope, hydrated);
+          return;
+        }
         if (bu23ohCanPaint()) {
           for (const provider of (Array.isArray(epgPayload?.providers) ? epgPayload.providers : [])) {
             const addonId = String(provider?.addonId || '').trim();
@@ -4278,6 +4335,13 @@ const timelineStart = floorHalfHour(now);
           return updated ? next : current;
         });
       }).catch((error: any) => {
+        if (tr599DeferredCache) {
+          const pending = tr599DeferredCache;
+          tr599DeferredCache = null;
+          // Do not lock the entire guide out on an upstream EPG outage.
+          console.warn('[BU23TR599 EPG UNAVAILABLE] using verified station cache');
+          tr599PublishCache(pending.scope, tr599HydrateCachedGuide(pending.rows, null, Date.now()));
+        }
         if (!w121zlive122Signal.aborted) {
           console.warn('[W121ZEPG171I EPG FIRST] request unavailable', String(error?.message || error));
         }
